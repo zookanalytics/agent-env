@@ -89,14 +89,21 @@ RUN ARCH=$(dpkg --print-architecture) && \
   rm "actionlint_${ACTIONLINT_VERSION}_linux_${ARCH}.tar.gz" && \
   actionlint --version
 
-# Install uv (Python script/package runner). Uses the base image's system
-# Python by default, so no interpreter download is needed at runtime.
+# Install uv (Python script/package runner). It uses the base image's system
+# Python, so nothing extra is downloaded for scripts that run on that version.
+# A script pinned to another Python makes uv fetch one from GitHub release
+# assets, which the firewall blocks unless the repo allows that host.
 ARG UV_VERSION=0.13.13
-RUN UV_ARCH=$(uname -m) && \
-  wget "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" && \
-  tar -xzf "uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" -C /usr/local/bin --strip-components=1 && \
-  rm "uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" && \
+RUN UV_TARBALL="uv-$(uname -m)-unknown-linux-gnu.tar.gz" && \
+  wget "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TARBALL}" \
+       "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_TARBALL}.sha256" && \
+  sha256sum -c "${UV_TARBALL}.sha256" && \
+  tar -xzf "${UV_TARBALL}" -C /usr/local/bin --strip-components=1 --no-same-owner && \
+  rm "${UV_TARBALL}" "${UV_TARBALL}.sha256" && \
   uv --version
+# The uv cache (container layer) and project .venv (bind-mounted workspace) are
+# on different filesystems, so hardlinking always fails; copy without warning.
+ENV UV_LINK_MODE=copy
 
 # Install Playwright system dependencies (browsers installed per-project in postCreateCommand)
 RUN pnpm dlx playwright install-deps
