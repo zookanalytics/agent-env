@@ -1,11 +1,12 @@
-# Project-specific domains for this repo
-# Base domains are provided by the devcontainer image (image/config/allowed-domains.txt)
+# Project-specific allowed domains for this repo
+# Base domains come from the devcontainer image (image/config/allowed-domains.txt);
+# do not repeat them here.
 
-# Firecrawl MCP
-api.firecrawl.dev
-mcp.firecrawl.dev
 
-# Convex (project-specific *.convex.cloud domains belong in the project's own allowed-domains.txt)
+###########################################################
+# Project services
+###########################################################
+# Convex
 api.convex.dev
 version.convex.dev
 auth.convex.dev
@@ -21,17 +22,36 @@ worker.clerkprod-cloudflare.net
 vercel.com
 api.vercel.com
 
-# Playwright
-playwright.dev
-playwright.download.prss.microsoft.com
-cdn.playwright.dev
+# Google Fonts
+fonts.gstatic.com
+fonts.googleapis.com
+
+# Error tracking / analytics
+sentry.io
+statsig.com
+
+
+###########################################################
+# AI Tooling
+###########################################################
+# Firecrawl MCP
+api.firecrawl.dev
+mcp.firecrawl.dev
 
 # Google Cloud Storage (Claude Code installer)
 storage.googleapis.com
 
-# Google Fonts
-fonts.gstatic.com
-fonts.googleapis.com
+# Agent Flywheel (Dicklesworth)
+agent-flywheel.com
+
+
+###########################################################
+# Dev tooling
+###########################################################
+# Playwright
+playwright.dev
+playwright.download.prss.microsoft.com
+cdn.playwright.dev
 
 # VS Code extensions
 main.vscode-cdn.net
@@ -43,22 +63,10 @@ anthropic.gallerycdn.vsassets.io
 unpkg.com
 json.schemastore.org
 
-# Error tracking / analytics
-sentry.io
-statsig.com
 
+###########################################################
+# Other
+###########################################################
 # Certificate validation
 crl3.digicert.com
 ocsp.digicert.com
-
-# Local services
-host.docker.internal
-
-# OpenAI (if needed)
-api.openai.com
-
-# GitHub artifacts
-productionresultssa1.blob.core.windows.net
-
-# Agent Flywheel (Dicklesworth)
-agent-flywheel.com
