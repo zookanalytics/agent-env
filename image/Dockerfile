@@ -89,6 +89,15 @@ RUN ARCH=$(dpkg --print-architecture) && \
   rm "actionlint_${ACTIONLINT_VERSION}_linux_${ARCH}.tar.gz" && \
   actionlint --version
 
+# Install uv (Python script/package runner). Uses the base image's system
+# Python by default, so no interpreter download is needed at runtime.
+ARG UV_VERSION=0.13.13
+RUN UV_ARCH=$(uname -m) && \
+  wget "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" && \
+  tar -xzf "uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" -C /usr/local/bin --strip-components=1 && \
+  rm "uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" && \
+  uv --version
+
 # Install Playwright system dependencies (browsers installed per-project in postCreateCommand)
 RUN pnpm dlx playwright install-deps
 

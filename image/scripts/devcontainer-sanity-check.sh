@@ -21,6 +21,7 @@ echo "---"
 
 # Core runtimes
 check "bun runtime" "bun --version"
+check "uv" "uv --version"
 check "node runtime" "node --version"
 check "pnpm runtime" "pnpm --version"
 
