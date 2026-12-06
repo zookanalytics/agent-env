@@ -498,6 +498,9 @@ function extractMountTarget(mount: unknown): string | undefined {
   return undefined;
 }
 
+/** Object-form mount keys emitted explicitly (in a fixed order) by mergeMounts. */
+const MOUNT_CORE_KEYS = new Set(['source', 'target', 'destination', 'type']);
+
 /**
  * Merge mount arrays with target-path deduplication.
  * Managed mounts win on target path collision.
@@ -532,6 +535,12 @@ export function mergeMounts(managedMounts: string[], repoMounts?: unknown): stri
       if (obj.target) parts.push(`target=${obj.target}`);
       else if (obj.destination) parts.push(`target=${obj.destination}`);
       if (obj.type) parts.push(`type=${obj.type}`);
+      // Carry every other option through (readonly, consistency, ...). Dropping
+      // them would silently turn a read-only mount into a writable one.
+      for (const [key, value] of Object.entries(obj)) {
+        if (MOUNT_CORE_KEYS.has(key) || value === undefined || value === null) continue;
+        parts.push(value === true ? key : `${key}=${String(value)}`);
+      }
       filteredRepo.push(parts.join(','));
     }
   }

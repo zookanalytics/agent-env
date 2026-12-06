@@ -291,6 +291,17 @@ describe('mergeMounts', () => {
     expect(mergeMounts(managed, repo)).toEqual(['source=b,target=/bar,type=bind']);
   });
 
+  it('keeps readonly and other options on object-form repo mounts', () => {
+    const repo = [
+      { source: 'b', target: '/bar', type: 'bind', readonly: true },
+      { source: 'c', target: '/baz', type: 'bind', consistency: 'cached', readonly: false },
+    ];
+    expect(mergeMounts([], repo)).toEqual([
+      'source=b,target=/bar,type=bind,readonly',
+      'source=c,target=/baz,type=bind,consistency=cached,readonly=false',
+    ]);
+  });
+
   it('handles object-form mounts with destination synonym', () => {
     const managed = ['source=m,target=/dest,type=bind'];
     const repo = [{ source: 'r', destination: '/dest', type: 'bind' }];
