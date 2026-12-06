@@ -473,6 +473,29 @@ export function mergeRunArgs(managedArgs: string[], repoArgs?: unknown): string[
 // ─── Mounts Merge ────────────────────────────────────────────────────────────
 
 /**
+ * Docker `--mount` options carried over from object-form repo mounts. Anything
+ * else on the object is dropped: an unknown field makes `docker run` fail.
+ */
+const MOUNT_OPTION_KEYS = new Set([
+  'readonly',
+  'ro',
+  'consistency',
+  'bind-propagation',
+  'bind-nonrecursive',
+  'bind-recursive',
+  'volume-nocopy',
+  'volume-subpath',
+  'volume-driver',
+  'volume-opt',
+  'volume-label',
+  'tmpfs-size',
+  'tmpfs-mode',
+]);
+
+/** Options written as a bare flag when true (the form Docker and Podman both accept). */
+const MOUNT_FLAG_KEYS = new Set(['readonly', 'ro', 'bind-nonrecursive', 'volume-nocopy']);
+
+/**
  * Extract the target path from a mount specification.
  * Handles both string-form and object-form mounts.
  */
@@ -482,7 +505,11 @@ function extractMountTarget(mount: unknown): string | undefined {
     const parts = mount.split(',');
     for (const part of parts) {
       const trimmed = part.trim();
-      if (trimmed.startsWith('target=') || trimmed.startsWith('destination=')) {
+      if (
+        trimmed.startsWith('target=') ||
+        trimmed.startsWith('destination=') ||
+        trimmed.startsWith('dst=')
+      ) {
         return trimmed.split('=').slice(1).join('=');
       }
     }
@@ -493,9 +520,32 @@ function extractMountTarget(mount: unknown): string | undefined {
     const obj = mount as Record<string, unknown>;
     if (typeof obj.target === 'string') return obj.target;
     if (typeof obj.destination === 'string') return obj.destination;
+    if (typeof obj.dst === 'string') return obj.dst;
   }
 
   return undefined;
+}
+
+/**
+ * Render the known Docker options of an object-form mount as string-form fields.
+ * Skips non-scalar values and values that would break the comma-separated form.
+ */
+function formatMountOptions(obj: Record<string, unknown>): string[] {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(obj)) {
+    if (!MOUNT_OPTION_KEYS.has(key)) continue;
+    if (value === true && MOUNT_FLAG_KEYS.has(key)) {
+      parts.push(key);
+      continue;
+    }
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      continue;
+    }
+    const text = String(value);
+    if (text === '' || /[,"]/.test(text)) continue;
+    parts.push(`${key}=${text}`);
+  }
+  return parts;
 }
 
 /**
@@ -528,10 +578,13 @@ export function mergeMounts(managedMounts: string[], repoMounts?: unknown): stri
       // Object-form mounts: convert to string form
       const obj = mount as Record<string, unknown>;
       const parts: string[] = [];
-      if (obj.source) parts.push(`source=${obj.source}`);
-      if (obj.target) parts.push(`target=${obj.target}`);
-      else if (obj.destination) parts.push(`target=${obj.destination}`);
+      const source = obj.source ?? obj.src;
+      if (source) parts.push(`source=${source}`);
+      if (target) parts.push(`target=${target}`);
       if (obj.type) parts.push(`type=${obj.type}`);
+      // Keep readonly and the other known options. Dropping them would
+      // silently turn a read-only mount into a writable one.
+      parts.push(...formatMountOptions(obj));
       filteredRepo.push(parts.join(','));
     }
   }
