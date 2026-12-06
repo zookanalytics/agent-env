@@ -23,6 +23,8 @@ echo "---"
 check "bun runtime" "bun --version"
 check "node runtime" "node --version"
 check "pnpm runtime" "pnpm --version"
+check "uv runtime" "uv --version"
+check "uv finds system python" "uv python find --system"
 
 # AI CLIs
 check "claude cli" "command -v claude"
