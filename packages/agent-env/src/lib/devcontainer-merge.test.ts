@@ -302,6 +302,31 @@ describe('mergeMounts', () => {
     ]);
   });
 
+  it('drops unknown, non-scalar and unsafe options on object-form repo mounts', () => {
+    const repo = [
+      {
+        source: 'b',
+        target: '/bar',
+        type: 'bind',
+        external: true,
+        bind: { propagation: 'rshared' },
+        consistency: 'cached,target=/etc/agent-env',
+        'bind-propagation': '',
+        'bind-recursive': true,
+      },
+    ];
+    expect(mergeMounts([], repo)).toEqual(['source=b,target=/bar,type=bind,bind-recursive=true']);
+  });
+
+  it('treats src and dst as source and target aliases', () => {
+    const managed = ['source=m,target=/dest,type=bind'];
+    expect(mergeMounts(managed, [{ src: 'r', dst: '/dest', type: 'bind' }])).toEqual(managed);
+    expect(mergeMounts(managed, ['src=r,dst=/dest,type=bind'])).toEqual(managed);
+    expect(mergeMounts([], [{ src: 'r', dst: '/other', type: 'bind' }])).toEqual([
+      'source=r,target=/other,type=bind',
+    ]);
+  });
+
   it('handles object-form mounts with destination synonym', () => {
     const managed = ['source=m,target=/dest,type=bind'];
     const repo = [{ source: 'r', destination: '/dest', type: 'bind' }];
