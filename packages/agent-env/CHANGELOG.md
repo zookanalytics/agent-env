@@ -1,5 +1,15 @@
 # @zookanalytics/agent-env
 
+## 1.4.0
+
+### Minor Changes
+
+- [#134](https://github.com/zookanalytics/agent-env/pull/134) [`e362609`](https://github.com/zookanalytics/agent-env/commit/e362609b8238b23a3fb24363f1f6de3c055aba8c) Thanks [@johnzook](https://github.com/johnzook)! - Add `uv` to the managed image and allow PyPI (`pypi.org`, `files.pythonhosted.org`) through the firewall, so Python scripts with dependencies can run in any instance without per-repo setup. uv runs on the image's system Python; scripts that pin a different Python version still need the repo to allow the interpreter download.
+
+### Patch Changes
+
+- [#136](https://github.com/zookanalytics/agent-env/pull/136) [`fe9e618`](https://github.com/zookanalytics/agent-env/commit/fe9e618addc6286747c735e40dff84987cc544be) Thanks [@johnzook](https://github.com/johnzook)! - Keep `readonly` and other options on object-form `mounts` from a repo's devcontainer config. They were dropped during the merge, so a mount declared read-only became writable.
+
 ## 1.3.2
 
 ### Patch Changes
