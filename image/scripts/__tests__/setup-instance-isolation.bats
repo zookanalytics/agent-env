@@ -104,6 +104,22 @@ write_creds() {
 }
 
 # =============================================================================
+# Test: E005 reports the underlying error instead of a bare "not writable"
+# =============================================================================
+@test "E005: includes the underlying error when a directory is not writable" {
+  mkdir -p "$SHARED_DATA_DIR/claude"
+  chmod 555 "$SHARED_DATA_DIR/claude"
+
+  run_isolation_script "test-instance"
+
+  chmod 755 "$SHARED_DATA_DIR/claude"
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"E005: ERROR: Directory not writable: $SHARED_DATA_DIR/claude"* ]]
+  [[ "$output" == *"Cause:"*"Permission denied"* ]]
+}
+
+# =============================================================================
 # Test: Creates correct directory structure
 # =============================================================================
 @test "creates correct directory structure" {
@@ -115,6 +131,22 @@ write_creds() {
   [ -d "$SHARED_DATA_DIR/claude" ]
   [ -d "$SHARED_DATA_DIR/gemini" ]
   [ -d "$SHARED_DATA_DIR/instance/test-instance/claude" ]
+}
+
+# =============================================================================
+# Test: Write checks use a private probe file, so concurrent instances starting
+# at the same moment cannot delete each other's probe and fail with E005
+# =============================================================================
+@test "write check ignores a probe file left by another instance" {
+  # Simulate another container mid-check: its probe name is taken and cannot be rm'd
+  mkdir -p "$SHARED_DATA_DIR/.write-test" "$SHARED_DATA_DIR/claude/.write-test"
+
+  run_isolation_script "test-instance"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"E005"* ]]
+  # The other instance's probe is left alone
+  [ -d "$SHARED_DATA_DIR/claude/.write-test" ]
 }
 
 # =============================================================================

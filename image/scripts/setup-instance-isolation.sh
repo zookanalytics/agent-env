@@ -31,7 +31,7 @@
 #
 # Error codes:
 #   E001: /shared-data is read-only
-#   E002: /shared-data write test timed out
+#   E002: /shared-data write test failed or timed out (directory looks writable)
 #   E003: AGENT_INSTANCE is not set
 #   E004: AGENT_INSTANCE contains invalid characters
 #   E005: Failed to create directory
@@ -133,14 +133,29 @@ SHARED_DATA_TIMEOUT="${SHARED_DATA_TIMEOUT:-5}"
 echo "=== Instance Isolation Setup ==="
 echo ""
 
+# Write-probe a directory with a unique file name. Several containers can start
+# at once against the same volume; a shared fixed name lets one instance delete
+# another's probe mid-check, which surfaces as a bogus "not writable" error.
+# On failure, PROBE_ERROR holds the underlying error so callers can report why.
+# shellcheck disable=SC2016 # single quotes intended: expanded by the inner bash
+probe_writable() {
+  local status=0
+  PROBE_ERROR=$(timeout "${SHARED_DATA_TIMEOUT}s" bash -c 'probe=$(mktemp "$1/.write-test.XXXXXX") && rm -f "$probe"' _ "$1" 2>&1) || status=$?
+  if [ "$status" -eq 124 ]; then
+    PROBE_ERROR="timed out after ${SHARED_DATA_TIMEOUT}s"
+  fi
+  [ "$status" -eq 0 ]
+}
+
 # 0a: Verify /shared-data is writable with timeout
 echo "[0] Verifying /shared-data is accessible..."
-if ! timeout "${SHARED_DATA_TIMEOUT}s" bash -c "touch '$SHARED_DATA/.write-test' && rm '$SHARED_DATA/.write-test'" 2>/dev/null; then
+if ! probe_writable "$SHARED_DATA"; then
   if [ ! -w "$SHARED_DATA" ]; then
     echo "E001: ERROR: /shared-data is read-only. Check volume mount configuration."
   else
-    echo "E002: ERROR: /shared-data write test timed out. Network volume may be unresponsive."
+    echo "E002: ERROR: /shared-data write test failed. Network volume may be unresponsive."
   fi
+  echo "  Cause: ${PROBE_ERROR:-unknown}"
   exit 1
 fi
 echo "  /shared-data is writable"
@@ -183,8 +198,9 @@ create_dir() {
     exit 1
   fi
   # Verify writable
-  if ! timeout "${SHARED_DATA_TIMEOUT}s" bash -c "touch '$dir/.write-test' && rm '$dir/.write-test'" 2>/dev/null; then
+  if ! probe_writable "$dir"; then
     echo "E005: ERROR: Directory not writable: $dir"
+    echo "  Cause: ${PROBE_ERROR:-unknown}"
     exit 1
   fi
 
