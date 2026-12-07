@@ -107,6 +107,8 @@ write_creds() {
 # Test: E005 reports the underlying error instead of a bare "not writable"
 # =============================================================================
 @test "E005: includes the underlying error when a directory is not writable" {
+  # Root ignores permission bits, so chmod cannot make the probe fail
+  [ "$(id -u)" -ne 0 ] || skip "requires a non-root user"
   mkdir -p "$SHARED_DATA_DIR/claude"
   chmod 555 "$SHARED_DATA_DIR/claude"
 
@@ -134,8 +136,9 @@ write_creds() {
 }
 
 # =============================================================================
-# Test: Write checks use a private probe file, so concurrent instances starting
-# at the same moment cannot delete each other's probe and fail with E005
+# Test: Write checks must not use the fixed `.write-test` name. Concurrent
+# instances sharing that name deleted each other's probe and failed with E005.
+# This guards against the fixed name returning; it does not simulate a race.
 # =============================================================================
 @test "write check ignores a probe file left by another instance" {
   # Simulate another container mid-check: its probe name is taken and cannot be rm'd
