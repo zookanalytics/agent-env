@@ -1,6 +1,6 @@
 {
   "name": "@zookanalytics/agent-env",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "CLI for creating isolated, AI-ready development environments",
   "type": "module",
   "bin": {
