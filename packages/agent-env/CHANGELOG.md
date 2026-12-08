@@ -1,5 +1,13 @@
 # @zookanalytics/agent-env
 
+## 1.4.1
+
+### Patch Changes
+
+- [#137](https://github.com/zookanalytics/agent-env/pull/137) [`b8c603a`](https://github.com/zookanalytics/agent-env/commit/b8c603a2a47c1d465935a2c28af5e808a750d9dd) Thanks [@johnzook](https://github.com/johnzook)! - Fix instances failing to start with `E005: Directory not writable: /shared-data/claude` when several instances are created or rebuilt at the same time. The shared-volume write check used one fixed probe file name, so concurrent setups deleted each other's probe; each check now uses its own unique file. When a write check does fail, the error now includes the underlying cause (for example `Permission denied` or a timeout) instead of discarding it.
+
+- [#137](https://github.com/zookanalytics/agent-env/pull/137) [`b8c603a`](https://github.com/zookanalytics/agent-env/commit/b8c603a2a47c1d465935a2c28af5e808a750d9dd) Thanks [@johnzook](https://github.com/johnzook)! - Start the managed tmux session with umask 022. When the container runtime gave `postStartCommand` a umask of 0000, every shell in tmux inherited it, oh-my-zsh created its completions cache as world-writable, and each new shell printed an "Insecure completion-dependent directories" warning.
+
 ## 1.4.0
 
 ### Minor Changes
