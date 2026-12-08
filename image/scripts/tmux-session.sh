@@ -12,6 +12,13 @@
 [[ "$TERM" == "xterm" ]] && export TERM=xterm-256color
 export COLORTERM="${COLORTERM:-truecolor}"
 
+# Normalize umask before starting the tmux server. Some container runtimes hand
+# `docker exec` (which runs postStartCommand) a umask of 0000; the tmux server
+# and every shell in it inherit that, so oh-my-zsh creates its cache dirs as 777
+# and then refuses to load completions ("Insecure completion-dependent
+# directories"). 022 matches the container's PID 1 and sshd sessions.
+umask 022
+
 # Fixed name — one managed session per container, matches postStartCommand LABEL
 session_name="agent-env"
 
