@@ -15,6 +15,7 @@ interface CreateOptions {
   purpose?: string;
   attach?: boolean;
   pull?: boolean;
+  mirror?: boolean;
 }
 
 export const createCommand = new Command('create')
@@ -24,6 +25,7 @@ export const createCommand = new Command('create')
   .option('--purpose <text>', 'Set the instance purpose/label at creation time')
   .option('--attach', 'Attach immediately after creation')
   .option('--no-pull', 'Skip pulling the managed image (use cached image)')
+  .option('--no-mirror', 'Clone directly from the URL instead of via the per-repo mirror')
   .option('--baseline', '[REMOVED] Config merge replaces this flag')
   .option('--no-baseline', '[REMOVED] Config merge replaces this flag')
   .action(async (name: string, options: CreateOptions & { baseline?: boolean }) => {
@@ -80,13 +82,26 @@ export const createCommand = new Command('create')
     console.log(`Creating instance '${name}' from ${repoUrl}...`);
 
     const progress = createProgressLine();
+    // Warnings emitted while the multi-line progress block is drawn would be
+    // overwritten by its next redraw, so hold them until it is cleared.
+    const warnings: string[] = [];
+    const baseLogger = deps.logger;
+    deps.logger = {
+      info: (msg) => baseLogger?.info(msg),
+      warn: (msg) => warnings.push(msg),
+    };
+    const flushWarnings = () => {
+      progress.clear();
+      for (const msg of warnings.splice(0)) baseLogger?.warn(msg);
+    };
     try {
       const result = await createInstance(name, repoUrl, deps, {
         purpose: options.purpose,
         onProgress: progress.update,
         pull: options.pull,
+        mirror: options.mirror,
       });
-      progress.clear();
+      flushWarnings();
 
       if (!result.ok) {
         const { code, message, suggestion } = result.error;
@@ -111,6 +126,6 @@ export const createCommand = new Command('create')
         }
       }
     } finally {
-      progress.clear();
+      flushWarnings();
     }
   });

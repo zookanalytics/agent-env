@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path';
 import type { ContainerLifecycle } from './container.js';
 import type { DevcontainerMergeDeps } from './devcontainer-merge.js';
 import type { DevcontainerFsDeps } from './devcontainer.js';
+import type { MirrorDeps } from './repo-mirror.js';
 import type { StateFsDeps } from './state.js';
 import type { ContainerError, WorkspacePath } from './types.js';
 import type { FsDeps } from './workspace.js';
@@ -43,6 +44,14 @@ import { copyManagedAssets, getManagedImage } from './devcontainer.js';
 import { pullManagedImage } from './managed-image-pull.js';
 import { MAX_PURPOSE_LENGTH } from './purpose-instance.js';
 import { copyRepoEnvFiles } from './repo-env.js';
+import {
+  createDefaultMirrorDeps,
+  gitErrorSuggestion,
+  isNetworkGitFailure,
+  prepareMirror,
+  resolveGitNetworkEnv,
+  summarizeGitStderr,
+} from './repo-mirror.js';
 import { createInitialState, ensureGitExclude, writeStateAtomic } from './state.js';
 import { AGENT_ENV_DIR, MAX_INSTANCE_NAME_LENGTH } from './types.js';
 import {
@@ -102,11 +111,6 @@ function validateCreateInputs(instanceName: string, purposeText: string): Create
   return null;
 }
 
-// ─── Constants ───────────────────────────────────────────────────────────────
-
-/** Timeout for git clone operation (120 seconds) */
-const GIT_CLONE_TIMEOUT = 120_000;
-
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 type Execute = (
@@ -134,6 +138,11 @@ export interface CreateInstanceDeps {
   devcontainerFsDeps: Pick<DevcontainerFsDeps, 'cp' | 'mkdir' | 'readFile' | 'stat' | 'writeFile'>;
   mergeDeps: DevcontainerMergeDeps;
   rm: typeof rm;
+  /**
+   * Per-repo mirror support. When absent, create always clones directly
+   * from the repo URL.
+   */
+  mirror?: MirrorDeps;
   logger?: {
     warn: (message: string) => void;
     info: (message: string) => void;
@@ -245,6 +254,7 @@ export function createDefaultDeps(): CreateInstanceDeps {
     devcontainerFsDeps: { cp, mkdir, readFile, stat, writeFile },
     mergeDeps: { readFile, writeFile, rename, access },
     rm,
+    mirror: createDefaultMirrorDeps(executor),
     logger: {
       warn: (msg) => console.warn(msg),
       info: (msg) => console.info(msg),
@@ -325,6 +335,11 @@ export interface CreateInstanceOptions {
    * whatever image is already cached locally. Defaults to true.
    */
   pull?: boolean;
+  /**
+   * When false, skip the per-repo mirror and clone directly from the URL.
+   * Defaults to true (mirror is used whenever deps.mirror is provided).
+   */
+  mirror?: boolean;
 }
 
 /**
@@ -349,13 +364,115 @@ export interface CreateInstanceOptions {
  * @returns CreateResult with success/failure info
  */
 /**
+ * Clone the repo into the workspace, using the per-repo mirror when possible.
+ *
+ * - Mirror available (fresh, or stale because its refresh failed):
+ *   `clone --reference <mirror> --dissociate <url>` — only objects the mirror
+ *   lacks are downloaded, and the workspace is fully self-contained
+ *   afterwards. Origin is the real URL.
+ * - That clone fails on the network: clone locally from the mirror and point
+ *   origin at the real URL, so a network drop doesn't block create.
+ * - No mirror: clone directly from the URL.
+ *
+ * The mirror lock is held until the workspace clone finishes, so another
+ * process can't fetch/gc/replace the mirror mid-clone.
+ *
+ * Network operations use stall detection (SSH keepalives / HTTPS low-speed
+ * limits) instead of a wall-clock timeout, so large clones aren't killed.
+ */
+async function cloneWorkspace(
+  repoUrl: string,
+  repoName: string,
+  wsPath: WorkspacePath,
+  deps: CreateInstanceDeps,
+  options?: CreateInstanceOptions
+): Promise<ExecuteResult> {
+  const onLine = options?.onProgress;
+  const mirrorDeps = options?.mirror === false ? undefined : deps.mirror;
+  const networkOpts = {
+    env: await resolveGitNetworkEnv(deps.executor, mirrorDeps?.env ?? process.env),
+    ...(onLine ? { onLine } : {}),
+  };
+  // Only ask git for progress output when someone is displaying it
+  const progress = onLine ? ['--progress'] : [];
+
+  if (!mirrorDeps) {
+    return deps.executor('git', ['clone', ...progress, repoUrl, wsPath.root], networkOpts);
+  }
+
+  const mirror = await prepareMirror(repoName, repoUrl, mirrorDeps, { onProgress: onLine });
+  if (mirror.status !== 'fresh' && mirror.warning) {
+    deps.logger?.warn(`Warning: ${mirror.warning}`);
+  }
+
+  if (mirror.status === 'unavailable') {
+    return deps.executor('git', ['clone', ...progress, repoUrl, wsPath.root], networkOpts);
+  }
+
+  try {
+    const refClone = await deps.executor(
+      'git',
+      ['clone', ...progress, '--reference', mirror.path, '--dissociate', repoUrl, wsPath.root],
+      networkOpts
+    );
+    if (refClone.ok || !isNetworkGitFailure(refClone.stderr)) {
+      return refClone;
+    }
+    deps.logger?.warn(
+      'Warning: Network failed during clone; creating the workspace from the local repo mirror instead.'
+    );
+    await deps.rm(wsPath.root, { recursive: true, force: true });
+    return await cloneFromMirrorOffline(mirror.path, repoUrl, wsPath, deps, onLine);
+  } finally {
+    await mirror.release();
+  }
+}
+
+/**
+ * Offline path: clone from the local mirror (no network), then point origin
+ * back at the real URL so later fetches/pushes go upstream.
+ */
+async function cloneFromMirrorOffline(
+  mirrorPath: string,
+  repoUrl: string,
+  wsPath: WorkspacePath,
+  deps: CreateInstanceDeps,
+  onLine?: (line: string) => void
+): Promise<ExecuteResult> {
+  const progress = onLine ? ['--progress'] : [];
+  const localClone = await deps.executor(
+    'git',
+    ['clone', ...progress, mirrorPath, wsPath.root],
+    onLine ? { onLine } : {}
+  );
+  if (!localClone.ok) return localClone;
+
+  const setUrl = await deps.executor('git', [
+    '-C',
+    wsPath.root,
+    'remote',
+    'set-url',
+    'origin',
+    repoUrl,
+  ]);
+  if (!setUrl.ok) return setUrl;
+
+  deps.logger?.warn(
+    'Warning: Workspace was created from a cached mirror and may be behind origin. Run `git fetch` inside the instance once the network is back.'
+  );
+  return localClone;
+}
+
+/**
  * Clone the repository and create the .agent-env directory in the workspace.
  * Returns success or a CreateResult error (with rollback on failure).
  */
 async function cloneAndPrepareWorkspace(
   repoUrl: string,
+  repoName: string,
   wsPath: WorkspacePath,
-  deps: CreateInstanceDeps
+  deps: CreateInstanceDeps,
+  options?: CreateInstanceOptions
 ): Promise<{ ok: true } | (CreateResult & { ok: false })> {
   // Create parent directories
   try {
@@ -371,9 +488,7 @@ async function cloneAndPrepareWorkspace(
     };
   }
 
-  const cloneResult = await deps.executor('git', ['clone', repoUrl, wsPath.root], {
-    timeout: GIT_CLONE_TIMEOUT,
-  });
+  const cloneResult = await cloneWorkspace(repoUrl, repoName, wsPath, deps, options);
 
   if (!cloneResult.ok) {
     await safeRollback(wsPath.root, deps.rm, deps.logger);
@@ -381,8 +496,8 @@ async function cloneAndPrepareWorkspace(
       ok: false,
       error: {
         code: 'GIT_ERROR',
-        message: `Git clone failed: ${cloneResult.stderr}`,
-        suggestion: 'Check the repository URL and your access permissions.',
+        message: `Git clone failed: ${summarizeGitStderr(cloneResult.stderr)}`,
+        suggestion: gitErrorSuggestion(cloneResult.stderr),
       },
     };
   }
@@ -494,7 +609,7 @@ export async function createInstance(
   }
 
   // Step 3-4: Clone repo and create .agent-env directory
-  const prepResult = await cloneAndPrepareWorkspace(repoUrl, wsPath, deps);
+  const prepResult = await cloneAndPrepareWorkspace(repoUrl, repoName, wsPath, deps, options);
   if (!prepResult.ok) return prepResult;
 
   // Step 5: Merge config and write generated devcontainer.json

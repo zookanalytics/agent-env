@@ -168,6 +168,27 @@ Create a new isolated development environment.
 ```bash
 agent-env create my-project --repo https://github.com/user/repo
 agent-env create my-project --repo .  # Use current directory's git remote
+agent-env create my-project --repo <url> --no-mirror  # Skip the repo mirror
+```
+
+`create` keeps one bare mirror per repo under `~/.agent-env/repos/<slug>/mirrors/`
+(keyed by host/owner/repo, so SSH and HTTPS URLs of the same repo share it).
+Each create fetches new changes into the mirror and then clones with
+`--reference <mirror> --dissociate`, so only missing objects are downloaded and the
+workspace doesn't depend on the mirror afterward. The first mirror is built in
+stages (latest snapshot first, then history in chunks), so an interrupted
+download resumes on the next create. If the network is down but a mirror
+exists, the workspace is cloned from the mirror and `origin` still points at
+the real URL. Run `git fetch` once you're back online.
+
+### `mirror add`
+
+Adopt an existing local clone as the repo's mirror, skipping the initial download.
+
+```bash
+agent-env mirror add ~/code/big-repo          # origin URL is read from the clone
+agent-env mirror add ./clone --url <url>      # override the URL
+agent-env mirror add ./clone --force          # replace an existing mirror
 ```
 
 ### `list`

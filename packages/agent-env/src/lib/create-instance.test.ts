@@ -1,5 +1,6 @@
 import type { ExecuteResult } from '@zookanalytics/shared';
 
+import { createExecutor } from '@zookanalytics/shared';
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ import type { CreateInstanceDeps } from './create-instance.js';
 
 import { createInstance, resolveRepoUrl, attachToInstance } from './create-instance.js';
 import { getBaselineConfigPath, getManagedImage, getTemplatesPath } from './devcontainer.js';
+import { createDefaultMirrorDeps, getMirrorPaths } from './repo-mirror.js';
 import { AGENT_ENV_DIR, WORKSPACES_DIR } from './types.js';
 
 // ─── createInstance tests ───────────────────────────────────────────────────
@@ -231,16 +233,41 @@ describe('createInstance', () => {
     expect(result.containerName).toBe('ae-repo-feature');
   });
 
-  it('calls git clone with correct arguments and timeout', async () => {
+  it('calls git clone with stall detection instead of a wall-clock timeout', async () => {
     const deps = createTestDeps(gitCloneSuccess);
 
     await createInstance('auth', 'https://github.com/user/agent-env.git', deps);
 
-    expect(deps.executor).toHaveBeenCalledWith(
-      'git',
-      expect.arrayContaining(['clone', 'https://github.com/user/agent-env.git']),
-      expect.objectContaining({ timeout: 120_000 })
+    const cloneCall = vi
+      .mocked(deps.executor)
+      .mock.calls.find(([cmd, args]) => cmd === 'git' && args?.[0] === 'clone');
+    expect(cloneCall).toBeDefined();
+    const [, args, opts] = cloneCall as [string, string[], Record<string, unknown>];
+    expect(args).toEqual(
+      expect.arrayContaining(['clone', 'https://github.com/user/agent-env.git'])
     );
+    expect(opts).not.toHaveProperty('timeout');
+    const env = opts.env as Record<string, string>;
+    expect(env.GIT_SSH_COMMAND ?? '').toContain('ServerAliveInterval=15');
+  });
+
+  it('suggests retrying (not checking the URL) when the clone dies with early EOF', async () => {
+    const deps = createTestDeps({
+      ok: false,
+      stdout: '',
+      stderr:
+        'Receiving objects:  41% (1/2)\nfetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output',
+      exitCode: 128,
+    });
+
+    const result = await createInstance('auth', 'git@github.com:user/agent-env.git', deps);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.suggestion).toContain('Retry');
+    expect(result.error.suggestion).not.toContain('Check the repository URL');
+    // Progress chatter is stripped from the error message
+    expect(result.error.message).not.toContain('Receiving objects');
   });
 
   it('calls devcontainerUp after successful clone with AGENT_INSTANCE and AGENT_ENV_PURPOSE', async () => {
@@ -1045,5 +1072,160 @@ describe('attachToInstance', () => {
     expect(result.error.code).toBe('CONTAINER_ERROR');
     expect(result.error.message).toContain('tmux is not available');
     expect(result.error.suggestion).toContain('tmux is installed');
+  });
+});
+
+// ─── createInstance with the per-repo mirror (real git) ─────────────────────
+
+describe('createInstance with repo mirror', () => {
+  const GIT_TEST_ENV = {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const realExec = createExecutor();
+  const gitExec = (command: string, args: string[] = [], options: Record<string, unknown> = {}) =>
+    realExec(command, args, {
+      ...options,
+      env: { ...GIT_TEST_ENV, ...((options.env as Record<string, string>) ?? {}) },
+    });
+
+  async function gitOk(args: string[]): Promise<string> {
+    const r = await gitExec('git', args);
+    if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  }
+
+  async function makeUpstream(): Promise<{ path: string; url: string }> {
+    const path = join(tempDir, 'upstream', 'agent-env');
+    await gitOk(['init', '--quiet', '-b', 'main', path]);
+    for (let i = 1; i <= 3; i++) {
+      await writeFile(join(path, 'f.txt'), `${i}\n`);
+      await gitOk(['-C', path, 'add', 'f.txt']);
+      await gitOk(['-C', path, 'commit', '--quiet', '-m', `c${i}`]);
+    }
+    return { path, url: `file://${path}` };
+  }
+
+  const NETWORK_DOWN: ExecuteResult = {
+    ok: false,
+    stdout: '',
+    stderr: 'fatal: unable to access remote: Could not resolve host: example.com',
+    exitCode: 128,
+  };
+
+  /**
+   * Test deps whose git calls hit real git, with mirror support enabled.
+   * `fail(args)` may return a canned result to simulate remote failures.
+   */
+  function createMirrorDeps(
+    fail: (args: string[]) => ExecuteResult | undefined = () => undefined
+  ): CreateInstanceDeps {
+    const deps = createTestDeps(gitCloneSuccess);
+    const executor = vi.fn(
+      async (command: string, args: string[] = [], opts: Record<string, unknown> = {}) => {
+        if (command !== 'git') {
+          return { ok: false, stdout: '', stderr: `command not found: ${command}`, exitCode: 127 };
+        }
+        return fail(args) ?? gitExec(command, args, opts);
+      }
+    );
+    deps.executor = executor;
+    deps.mirror = {
+      ...createDefaultMirrorDeps(executor),
+      homedir: () => tempDir,
+      sleep: vi.fn().mockResolvedValue(undefined),
+      env: {},
+    };
+    return deps;
+  }
+
+  const mirrorPaths = (url: string) => getMirrorPaths('agent-env', url, { homedir: () => tempDir });
+
+  it('builds the mirror, then clones the workspace via --reference --dissociate', async () => {
+    const { url } = await makeUpstream();
+    const deps = createMirrorDeps();
+
+    const result = await createInstance('auth', url, deps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const ws = result.workspacePath.root;
+    const { mirror, lock } = mirrorPaths(url);
+    expect(await gitOk(['-C', mirror, 'rev-parse', '--is-shallow-repository'])).toBe('false');
+    expect(await gitOk(['-C', ws, 'remote', 'get-url', 'origin'])).toBe(url);
+    expect(await gitOk(['-C', ws, 'rev-list', '--count', 'HEAD'])).toBe('3');
+    await expect(stat(join(ws, '.git', 'objects', 'info', 'alternates'))).rejects.toThrow();
+    expect(vi.mocked(deps.executor)).toHaveBeenCalledWith(
+      'git',
+      expect.arrayContaining(['clone', '--reference', mirror, '--dissociate', url]),
+      expect.anything()
+    );
+    // Lock is released once the workspace clone is done
+    await expect(stat(lock)).rejects.toThrow();
+  });
+
+  it('falls back to the cached mirror when the network is down', async () => {
+    const { url } = await makeUpstream();
+    let offline = false;
+    // Anything that would contact the remote fails like a dead network
+    const deps = createMirrorDeps((args) =>
+      offline &&
+      (args.includes('fetch') ||
+        args.includes('ls-remote') ||
+        (args[0] === 'clone' && args.includes(url)))
+        ? NETWORK_DOWN
+        : undefined
+    );
+    const first = await createInstance('one', url, deps);
+    expect(first.ok).toBe(true);
+
+    offline = true;
+    const second = await createInstance('two', url, deps);
+
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    const ws = second.workspacePath.root;
+    expect(await gitOk(['-C', ws, 'remote', 'get-url', 'origin'])).toBe(url);
+    expect(await gitOk(['-C', ws, 'rev-parse', '--abbrev-ref', 'HEAD'])).toBe('main');
+    expect(deps.logger?.warn).toHaveBeenCalledWith(expect.stringContaining('may be behind origin'));
+  });
+
+  it('still clones from the network when only the mirror refresh failed', async () => {
+    const { path, url } = await makeUpstream();
+    let breakMirrorFetch = false;
+    const deps = createMirrorDeps((args) =>
+      breakMirrorFetch && args.includes('fetch')
+        ? { ok: false, stdout: '', stderr: 'fatal: could not lock config file', exitCode: 255 }
+        : undefined
+    );
+    expect((await createInstance('one', url, deps)).ok).toBe(true);
+
+    await writeFile(join(path, 'f.txt'), 'new\n');
+    await gitOk(['-C', path, 'commit', '--quiet', '-am', 'new upstream commit']);
+    const tip = await gitOk(['-C', path, 'rev-parse', 'HEAD']);
+
+    breakMirrorFetch = true;
+    const second = await createInstance('two', url, deps);
+
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(await gitOk(['-C', second.workspacePath.root, 'rev-parse', 'HEAD'])).toBe(tip);
+    expect(deps.logger?.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('may be behind origin')
+    );
+  });
+
+  it('skips the mirror when mirror: false', async () => {
+    const { url } = await makeUpstream();
+    const deps = createMirrorDeps();
+
+    const result = await createInstance('auth', url, deps, { mirror: false });
+
+    expect(result.ok).toBe(true);
+    await expect(stat(mirrorPaths(url).mirror)).rejects.toThrow();
   });
 });
