@@ -11,7 +11,7 @@ import type { CreateInstanceDeps } from './create-instance.js';
 
 import { createInstance, resolveRepoUrl, attachToInstance } from './create-instance.js';
 import { getBaselineConfigPath, getManagedImage, getTemplatesPath } from './devcontainer.js';
-import { createDefaultMirrorDeps } from './repo-mirror.js';
+import { createDefaultMirrorDeps, getMirrorPaths } from './repo-mirror.js';
 import { AGENT_ENV_DIR, WORKSPACES_DIR } from './types.js';
 
 // ─── createInstance tests ───────────────────────────────────────────────────
@@ -1110,14 +1110,28 @@ describe('createInstance with repo mirror', () => {
     return { path, url: `file://${path}` };
   }
 
-  /** Test deps whose git calls hit real git, with mirror support enabled */
-  function createMirrorDeps(): CreateInstanceDeps {
+  const NETWORK_DOWN: ExecuteResult = {
+    ok: false,
+    stdout: '',
+    stderr: 'fatal: unable to access remote: Could not resolve host: example.com',
+    exitCode: 128,
+  };
+
+  /**
+   * Test deps whose git calls hit real git, with mirror support enabled.
+   * `fail(args)` may return a canned result to simulate remote failures.
+   */
+  function createMirrorDeps(
+    fail: (args: string[]) => ExecuteResult | undefined = () => undefined
+  ): CreateInstanceDeps {
     const deps = createTestDeps(gitCloneSuccess);
     const executor = vi.fn(
-      async (command: string, args: string[] = [], opts: Record<string, unknown> = {}) =>
-        command === 'git'
-          ? gitExec(command, args, opts)
-          : { ok: false, stdout: '', stderr: `command not found: ${command}`, exitCode: 127 }
+      async (command: string, args: string[] = [], opts: Record<string, unknown> = {}) => {
+        if (command !== 'git') {
+          return { ok: false, stdout: '', stderr: `command not found: ${command}`, exitCode: 127 };
+        }
+        return fail(args) ?? gitExec(command, args, opts);
+      }
     );
     deps.executor = executor;
     deps.mirror = {
@@ -1129,7 +1143,7 @@ describe('createInstance with repo mirror', () => {
     return deps;
   }
 
-  const mirrorPath = () => join(tempDir, AGENT_ENV_DIR, 'repos', 'agent-env', 'mirror.git');
+  const mirrorPaths = (url: string) => getMirrorPaths('agent-env', url, { homedir: () => tempDir });
 
   it('builds the mirror, then clones the workspace via --reference --dissociate', async () => {
     const { url } = await makeUpstream();
@@ -1140,24 +1154,36 @@ describe('createInstance with repo mirror', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const ws = result.workspacePath.root;
-    expect(await gitOk(['-C', mirrorPath(), 'rev-parse', '--is-shallow-repository'])).toBe('false');
+    const { mirror, lock } = mirrorPaths(url);
+    expect(await gitOk(['-C', mirror, 'rev-parse', '--is-shallow-repository'])).toBe('false');
     expect(await gitOk(['-C', ws, 'remote', 'get-url', 'origin'])).toBe(url);
     expect(await gitOk(['-C', ws, 'rev-list', '--count', 'HEAD'])).toBe('3');
     await expect(stat(join(ws, '.git', 'objects', 'info', 'alternates'))).rejects.toThrow();
     expect(vi.mocked(deps.executor)).toHaveBeenCalledWith(
       'git',
-      expect.arrayContaining(['clone', '--reference', mirrorPath(), '--dissociate', url]),
+      expect.arrayContaining(['clone', '--reference', mirror, '--dissociate', url]),
       expect.anything()
     );
+    // Lock is released once the workspace clone is done
+    await expect(stat(lock)).rejects.toThrow();
   });
 
-  it('falls back to the cached mirror when the remote is unreachable', async () => {
-    const { path, url } = await makeUpstream();
-    const deps = createMirrorDeps();
+  it('falls back to the cached mirror when the network is down', async () => {
+    const { url } = await makeUpstream();
+    let offline = false;
+    // Anything that would contact the remote fails like a dead network
+    const deps = createMirrorDeps((args) =>
+      offline &&
+      (args.includes('fetch') ||
+        args.includes('ls-remote') ||
+        (args[0] === 'clone' && args.includes(url)))
+        ? NETWORK_DOWN
+        : undefined
+    );
     const first = await createInstance('one', url, deps);
     expect(first.ok).toBe(true);
 
-    await rm(path, { recursive: true, force: true }); // simulate network down
+    offline = true;
     const second = await createInstance('two', url, deps);
 
     expect(second.ok).toBe(true);
@@ -1168,6 +1194,31 @@ describe('createInstance with repo mirror', () => {
     expect(deps.logger?.warn).toHaveBeenCalledWith(expect.stringContaining('may be behind origin'));
   });
 
+  it('still clones from the network when only the mirror refresh failed', async () => {
+    const { path, url } = await makeUpstream();
+    let breakMirrorFetch = false;
+    const deps = createMirrorDeps((args) =>
+      breakMirrorFetch && args.includes('fetch')
+        ? { ok: false, stdout: '', stderr: 'fatal: could not lock config file', exitCode: 255 }
+        : undefined
+    );
+    expect((await createInstance('one', url, deps)).ok).toBe(true);
+
+    await writeFile(join(path, 'f.txt'), 'new\n');
+    await gitOk(['-C', path, 'commit', '--quiet', '-am', 'new upstream commit']);
+    const tip = await gitOk(['-C', path, 'rev-parse', 'HEAD']);
+
+    breakMirrorFetch = true;
+    const second = await createInstance('two', url, deps);
+
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(await gitOk(['-C', second.workspacePath.root, 'rev-parse', 'HEAD'])).toBe(tip);
+    expect(deps.logger?.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('may be behind origin')
+    );
+  });
+
   it('skips the mirror when mirror: false', async () => {
     const { url } = await makeUpstream();
     const deps = createMirrorDeps();
@@ -1175,6 +1226,6 @@ describe('createInstance with repo mirror', () => {
     const result = await createInstance('auth', url, deps, { mirror: false });
 
     expect(result.ok).toBe(true);
-    await expect(stat(mirrorPath())).rejects.toThrow();
+    await expect(stat(mirrorPaths(url).mirror)).rejects.toThrow();
   });
 });

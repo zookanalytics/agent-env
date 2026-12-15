@@ -171,7 +171,8 @@ agent-env create my-project --repo .  # Use current directory's git remote
 agent-env create my-project --repo <url> --no-mirror  # Skip the repo mirror
 ```
 
-`create` keeps one bare mirror per repo at `~/.agent-env/repos/<slug>/mirror.git`.
+`create` keeps one bare mirror per repo under `~/.agent-env/repos/<slug>/mirrors/`
+(keyed by host/owner/repo, so SSH and HTTPS URLs of the same repo share it).
 Each create fetches new changes into the mirror and then clones with
 `--reference <mirror> --dissociate`, so only missing objects are downloaded and the
 workspace doesn't depend on the mirror afterward. The first mirror is built in

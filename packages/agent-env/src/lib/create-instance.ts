@@ -47,9 +47,9 @@ import { copyRepoEnvFiles } from './repo-env.js';
 import {
   createDefaultMirrorDeps,
   gitErrorSuggestion,
-  gitNetworkEnv,
   isNetworkGitFailure,
   prepareMirror,
+  resolveGitNetworkEnv,
   summarizeGitStderr,
 } from './repo-mirror.js';
 import { createInitialState, ensureGitExclude, writeStateAtomic } from './state.js';
@@ -366,13 +366,16 @@ export interface CreateInstanceOptions {
 /**
  * Clone the repo into the workspace, using the per-repo mirror when possible.
  *
- * - Fresh mirror: `clone --reference <mirror> --dissociate <url>` — only
- *   objects the mirror lacks are downloaded, and the workspace is fully
- *   self-contained afterwards. Origin is the real URL.
- * - Stale mirror (refresh failed, e.g. network down) or a reference clone
- *   that fails on the network: clone locally from the mirror and point
+ * - Mirror available (fresh, or stale because its refresh failed):
+ *   `clone --reference <mirror> --dissociate <url>` — only objects the mirror
+ *   lacks are downloaded, and the workspace is fully self-contained
+ *   afterwards. Origin is the real URL.
+ * - That clone fails on the network: clone locally from the mirror and point
  *   origin at the real URL, so a network drop doesn't block create.
  * - No mirror: clone directly from the URL.
+ *
+ * The mirror lock is held until the workspace clone finishes, so another
+ * process can't fetch/gc/replace the mirror mid-clone.
  *
  * Network operations use stall detection (SSH keepalives / HTTPS low-speed
  * limits) instead of a wall-clock timeout, so large clones aren't killed.
@@ -387,7 +390,7 @@ async function cloneWorkspace(
   const onLine = options?.onProgress;
   const mirrorDeps = options?.mirror === false ? undefined : deps.mirror;
   const networkOpts = {
-    env: gitNetworkEnv(mirrorDeps?.env ?? process.env),
+    env: await resolveGitNetworkEnv(deps.executor, mirrorDeps?.env ?? process.env),
     ...(onLine ? { onLine } : {}),
   };
   // Only ask git for progress output when someone is displaying it
@@ -406,7 +409,7 @@ async function cloneWorkspace(
     return deps.executor('git', ['clone', ...progress, repoUrl, wsPath.root], networkOpts);
   }
 
-  if (mirror.status === 'fresh') {
+  try {
     const refClone = await deps.executor(
       'git',
       ['clone', ...progress, '--reference', mirror.path, '--dissociate', repoUrl, wsPath.root],
@@ -419,9 +422,10 @@ async function cloneWorkspace(
       'Warning: Network failed during clone; creating the workspace from the local repo mirror instead.'
     );
     await deps.rm(wsPath.root, { recursive: true, force: true });
+    return await cloneFromMirrorOffline(mirror.path, repoUrl, wsPath, deps, onLine);
+  } finally {
+    await mirror.release();
   }
-
-  return cloneFromMirrorOffline(mirror.path, repoUrl, wsPath, deps, onLine);
 }
 
 /**

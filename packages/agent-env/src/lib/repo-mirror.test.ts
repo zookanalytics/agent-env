@@ -1,22 +1,24 @@
 import type { ExecuteResult } from '@zookanalytics/shared';
 
 import { createExecutor } from '@zookanalytics/shared';
-import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { MirrorDeps } from './repo-mirror.js';
+import type { MirrorDeps, PrepareMirrorOptions, PrepareMirrorResult } from './repo-mirror.js';
 
 import {
   acquireMirrorLock,
   adoptMirror,
+  canonicalRepoKey,
   createDefaultMirrorDeps,
   getMirrorPaths,
   gitErrorSuggestion,
   gitNetworkEnv,
   isNetworkGitFailure,
   prepareMirror,
+  resolveGitNetworkEnv,
   summarizeGitStderr,
 } from './repo-mirror.js';
 import { deriveRepoSlug } from './workspace.js';
@@ -44,6 +46,13 @@ async function gitOk(args: string[]): Promise<string> {
   if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
   return r.stdout.trim();
 }
+
+const EARLY_EOF: ExecuteResult = {
+  ok: false,
+  stdout: '',
+  stderr: 'fatal: early EOF',
+  exitCode: 128,
+};
 
 let tempDir: string;
 let home: string;
@@ -82,31 +91,93 @@ function makeDeps(overrides: Partial<MirrorDeps> = {}): MirrorDeps {
   };
 }
 
+/** prepareMirror + release the held lock (tests don't clone afterwards) */
+async function prepare(
+  url: string,
+  deps: MirrorDeps,
+  options?: PrepareMirrorOptions
+): Promise<PrepareMirrorResult> {
+  const result = await prepareMirror('upstream', url, deps, options);
+  if (result.status !== 'unavailable') await result.release();
+  return result;
+}
+
+const mirrorOf = (url: string, deps: MirrorDeps) => getMirrorPaths('upstream', url, deps);
+
 // ─── Pure helpers ───────────────────────────────────────────────────────────
 
-describe('gitNetworkEnv', () => {
-  it('adds SSH keepalives when nothing is configured', () => {
-    const env = gitNetworkEnv({});
-    expect(env.GIT_SSH_COMMAND).toBe('ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4');
+describe('canonicalRepoKey', () => {
+  it.each([
+    ['git@github.com:org/repo.git', 'github.com/org/repo'],
+    ['ssh://git@github.com/org/repo', 'github.com/org/repo'],
+    ['ssh://git@github.com:22/org/repo.git', 'github.com/org/repo'],
+    ['https://github.com/org/repo/', 'github.com/org/repo'],
+    ['https://user@GitHub.com/org/repo.git', 'github.com/org/repo'],
+    ['file:///srv/git/repo.git', '/srv/git/repo'],
+    ['/srv/git/repo', '/srv/git/repo'],
+  ])('%s → %s', (url, key) => {
+    expect(canonicalRepoKey(url)).toBe(key);
   });
 
-  it('extends an existing GIT_SSH_COMMAND instead of replacing it', () => {
-    const env = gitNetworkEnv({ GIT_SSH_COMMAND: 'ssh -i ~/.ssh/deploy' });
-    expect(env.GIT_SSH_COMMAND).toBe(
-      'ssh -i ~/.ssh/deploy -o ServerAliveInterval=15 -o ServerAliveCountMax=4'
+  it('gives SSH and HTTPS forms of one repo the same mirror, and same-named repos different ones', () => {
+    const deps = { homedir: () => '/h' };
+    const ssh = getMirrorPaths('repo', 'git@github.com:org/repo.git', deps);
+    const https = getMirrorPaths('repo', 'https://github.com/org/repo', deps);
+    const other = getMirrorPaths('repo', 'https://github.com/someone-else/repo', deps);
+    expect(ssh.mirror).toBe(https.mirror);
+    expect(other.mirror).not.toBe(ssh.mirror);
+    expect(ssh.mirror.startsWith('/h/.agent-env/repos/repo/mirrors/')).toBe(true);
+  });
+});
+
+describe('gitNetworkEnv', () => {
+  const KEEPALIVE = '-o ServerAliveInterval=15 -o ServerAliveCountMax=4';
+
+  it('adds SSH keepalives to plain ssh', () => {
+    expect(gitNetworkEnv({}, 'ssh').GIT_SSH_COMMAND).toBe(`ssh ${KEEPALIVE}`);
+  });
+
+  it('extends a custom OpenSSH command instead of replacing it', () => {
+    expect(gitNetworkEnv({}, '/usr/bin/ssh -i ~/.ssh/deploy').GIT_SSH_COMMAND).toBe(
+      `/usr/bin/ssh -i ~/.ssh/deploy ${KEEPALIVE}`
     );
   });
 
-  it('leaves GIT_SSH alone', () => {
-    expect(gitNetworkEnv({ GIT_SSH: '/usr/bin/plink' }).GIT_SSH_COMMAND).toBeUndefined();
+  it('leaves non-OpenSSH commands (e.g. plink) and GIT_SSH untouched', () => {
+    expect(gitNetworkEnv({}, 'plink -batch').GIT_SSH_COMMAND).toBeUndefined();
+    expect(gitNetworkEnv({}, undefined).GIT_SSH_COMMAND).toBeUndefined();
   });
 
   it('adds HTTPS low-speed limits after any existing GIT_CONFIG_COUNT entries', () => {
-    const env = gitNetworkEnv({ GIT_CONFIG_COUNT: '1' });
+    const env = gitNetworkEnv({ GIT_CONFIG_COUNT: '1' }, 'ssh');
     expect(env.GIT_CONFIG_COUNT).toBe('3');
     expect(env.GIT_CONFIG_KEY_1).toBe('http.lowSpeedLimit');
     expect(env.GIT_CONFIG_KEY_2).toBe('http.lowSpeedTime');
     expect(env.GIT_CONFIG_KEY_0).toBeUndefined();
+  });
+});
+
+describe('resolveGitNetworkEnv', () => {
+  const ok = (stdout: string): ExecuteResult => ({ ok: true, stdout, stderr: '', exitCode: 0 });
+
+  it('extends core.sshCommand from git config so custom keys keep working', async () => {
+    const executor = vi.fn().mockResolvedValue(ok('ssh -i ~/.ssh/work_key\n'));
+    const env = await resolveGitNetworkEnv(executor, {});
+    expect(executor).toHaveBeenCalledWith('git', ['config', '--get', 'core.sshCommand']);
+    expect(env.GIT_SSH_COMMAND).toMatch(/^ssh -i ~\/\.ssh\/work_key -o ServerAliveInterval/);
+  });
+
+  it('prefers GIT_SSH_COMMAND over core.sshCommand', async () => {
+    const executor = vi.fn();
+    const env = await resolveGitNetworkEnv(executor, { GIT_SSH_COMMAND: 'ssh -i k' });
+    expect(executor).not.toHaveBeenCalled();
+    expect(env.GIT_SSH_COMMAND).toMatch(/^ssh -i k -o/);
+  });
+
+  it('does not touch SSH when GIT_SSH is set', async () => {
+    const executor = vi.fn();
+    const env = await resolveGitNetworkEnv(executor, { GIT_SSH: '/usr/bin/plink' });
+    expect(env.GIT_SSH_COMMAND).toBeUndefined();
   });
 });
 
@@ -177,6 +248,35 @@ describe('acquireMirrorLock', () => {
     const release = await acquireMirrorLock(lock, deps);
     expect(release).not.toBeNull();
     await release?.();
+    expect((await readdir(tempDir)).filter((f) => f.startsWith('mirror.lock'))).toEqual([]);
+  });
+
+  it('never deletes a fresh lock that replaced the stale one it judged', async () => {
+    const lock = join(tempDir, 'mirror.lock');
+    await mkdir(lock);
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: 111, createdAt: Date.now() }));
+    const liveOwner = JSON.stringify({ pid: 222, createdAt: Date.now() });
+
+    let t = Date.now();
+    const base = makeDeps();
+    const deps = makeDeps({
+      isPidAlive: (pid) => pid !== 111,
+      now: () => t,
+      sleep: vi.fn().mockImplementation(async () => {
+        t += 30 * 60 * 1000;
+      }),
+      // Between judging pid 111 dead and breaking, another process breaks the
+      // stale lock and takes it (pid 222).
+      mkdir: (async (path: string, opts?: unknown) => {
+        if (String(path).endsWith('.break')) {
+          await writeFile(join(lock, 'owner.json'), liveOwner);
+        }
+        return base.mkdir(path, opts as never);
+      }) as typeof base.mkdir,
+    });
+
+    expect(await acquireMirrorLock(lock, deps)).toBeNull();
+    expect(await readFile(join(lock, 'owner.json'), 'utf-8')).toBe(liveOwner);
   });
 
   it('waits for a live holder, then gives up after the max wait', async () => {
@@ -207,10 +307,10 @@ describe('prepareMirror', () => {
     const deps = makeDeps();
     const onProgress = vi.fn();
 
-    const result = await prepareMirror('upstream', url, deps, { onProgress });
+    const result = await prepare(url, deps, { onProgress });
 
     expect(result.status).toBe('fresh');
-    const { mirror, partial } = getMirrorPaths('upstream', deps);
+    const { mirror, partial } = mirrorOf(url, deps);
     expect(await gitOk(['-C', mirror, 'rev-parse', '--is-shallow-repository'])).toBe('false');
     expect(await gitOk(['-C', mirror, 'rev-list', '--all', '--count'])).toBe('12');
     expect(await gitOk(['-C', mirror, 'show-ref'])).toMatch(
@@ -219,61 +319,90 @@ describe('prepareMirror', () => {
     expect(await gitOk(['-C', mirror, 'symbolic-ref', 'HEAD'])).toBe('refs/heads/trunk');
     await expect(stat(partial)).rejects.toThrow();
     expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('stage 1'));
-    // Lock is released
-    await expect(stat(getMirrorPaths('upstream', deps).lock)).rejects.toThrow();
+  });
+
+  it('holds the mirror lock until the caller releases it', async () => {
+    const { url } = await makeUpstream(2);
+    const deps = makeDeps();
+    const { lock } = mirrorOf(url, deps);
+
+    const result = await prepareMirror('upstream', url, deps);
+    if (result.status === 'unavailable') throw new Error('expected a mirror');
+    await expect(stat(lock)).resolves.toBeDefined();
+    await result.release();
+    await expect(stat(lock)).rejects.toThrow();
   });
 
   it('fetches new commits into an existing mirror', async () => {
     const { path, url } = await makeUpstream(3);
     const deps = makeDeps();
-    await prepareMirror('upstream', url, deps);
+    await prepare(url, deps);
 
     await writeFile(join(path, 'f.txt'), 'new\n');
     await gitOk(['-C', path, 'commit', '--quiet', '-am', 'new']);
     const tip = await gitOk(['-C', path, 'rev-parse', 'HEAD']);
 
-    const result = await prepareMirror('upstream', url, deps);
+    const result = await prepare(url, deps);
     expect(result.status).toBe('fresh');
-    expect(await gitOk(['-C', getMirrorPaths('upstream', deps).mirror, 'rev-parse', 'trunk'])).toBe(
-      tip
+    expect(await gitOk(['-C', mirrorOf(url, deps).mirror, 'rev-parse', 'trunk'])).toBe(tip);
+  });
+
+  it('reuses the mirror across URL forms and fetches via the form in use', async () => {
+    const { path, url } = await makeUpstream(3);
+    const deps = makeDeps();
+    await prepare(url, deps); // file:///…/upstream
+
+    const result = await prepare(path, deps); // same repo, plain path form
+    expect(result.status).toBe('fresh');
+    expect(mirrorOf(path, deps).mirror).toBe(mirrorOf(url, deps).mirror);
+    expect(await gitOk(['-C', mirrorOf(url, deps).mirror, 'remote', 'get-url', 'origin'])).toBe(
+      path
     );
   });
 
   it('returns stale (still usable) when the refresh fetch fails', async () => {
     const { path, url } = await makeUpstream(3);
     const deps = makeDeps();
-    await prepareMirror('upstream', url, deps);
+    await prepare(url, deps);
 
-    await rm(path, { recursive: true, force: true }); // "network down"
-    const result = await prepareMirror('upstream', url, deps);
+    await rm(path, { recursive: true, force: true });
+    const result = await prepare(url, deps);
 
     expect(result.status).toBe('stale');
     if (result.status !== 'stale') return;
-    expect(result.path).toBe(getMirrorPaths('upstream', deps).mirror);
+    expect(result.path).toBe(mirrorOf(url, deps).mirror);
     expect(result.warning).toContain('using cached copy');
+  });
+
+  it('does not retry auth / wrong-URL failures and leaves no partial behind', async () => {
+    const url = `file://${join(tempDir, 'does-not-exist')}`;
+    const executor = vi.fn(exec);
+    const deps = makeDeps({ executor });
+
+    const result = await prepare(url, deps);
+
+    expect(result.status).toBe('unavailable');
+    if (result.status !== 'unavailable') return;
+    expect(result.warning).not.toContain('resume');
+    expect(executor.mock.calls.filter(([, a]) => a?.includes('fetch'))).toHaveLength(1);
+    expect(deps.sleep).not.toHaveBeenCalled();
+    await expect(stat(mirrorOf(url, deps).partial)).rejects.toThrow();
   });
 
   it('keeps a partial build when interrupted and resumes it next time', async () => {
     const { url } = await makeUpstream(12);
     let failDeepen = true;
     const flakyExec = vi.fn(async (cmd: string, args: string[] = [], opts = {}) => {
-      if (failDeepen && args.some((a) => a.startsWith('--deepen'))) {
-        return {
-          ok: false,
-          stdout: '',
-          stderr: 'fatal: early EOF',
-          exitCode: 128,
-        } as ExecuteResult;
-      }
+      if (failDeepen && args.some((a) => a.startsWith('--deepen'))) return EARLY_EOF;
       return exec(cmd, args, opts);
     });
     const deps = makeDeps({ executor: flakyExec });
 
-    const first = await prepareMirror('upstream', url, deps);
+    const first = await prepare(url, deps);
     expect(first.status).toBe('unavailable');
     if (first.status !== 'unavailable') return;
     expect(first.warning).toContain('resume');
-    const { mirror, partial } = getMirrorPaths('upstream', deps);
+    const { mirror, partial } = mirrorOf(url, deps);
     await expect(stat(mirror)).rejects.toThrow();
     expect(await gitOk(['-C', partial, 'rev-parse', '--is-shallow-repository'])).toBe('true');
 
@@ -281,14 +410,14 @@ describe('prepareMirror', () => {
     failDeepen = false;
     flakyExec.mockClear();
     const onProgress = vi.fn();
-    const second = await prepareMirror('upstream', url, deps, { onProgress });
+    const second = await prepare(url, deps, { onProgress });
     expect(second.status).toBe('fresh');
     expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('Resuming'));
     expect(flakyExec.mock.calls.some(([, a]) => a?.includes('--depth'))).toBe(false);
     expect(await gitOk(['-C', mirror, 'rev-list', '--all', '--count'])).toBe('12');
   });
 
-  it('shrinks the deepen chunk and retries after a failure', async () => {
+  it('shrinks the deepen chunk and retries after a network failure', async () => {
     const { url } = await makeUpstream(5);
     let failures = 1;
     const deepenArgs: string[] = [];
@@ -296,32 +425,29 @@ describe('prepareMirror', () => {
       const deepen = args.find((a) => a.startsWith('--deepen'));
       if (deepen) {
         deepenArgs.push(deepen);
-        if (failures-- > 0) {
-          return {
-            ok: false,
-            stdout: '',
-            stderr: 'fatal: early EOF',
-            exitCode: 128,
-          } as ExecuteResult;
-        }
+        if (failures-- > 0) return EARLY_EOF;
       }
       return exec(cmd, args, opts);
     });
 
-    const result = await prepareMirror('upstream', url, makeDeps({ executor: flakyExec }));
+    const result = await prepare(url, makeDeps({ executor: flakyExec }));
     expect(result.status).toBe('fresh');
     expect(deepenArgs.slice(0, 2)).toEqual(['--deepen=100', '--deepen=50']);
   });
 
-  it('refuses a mirror that tracks a different URL (slug collision)', async () => {
-    const { url } = await makeUpstream(2);
-    const deps = makeDeps();
-    await prepareMirror('upstream', url, deps);
+  it('points HEAD at an existing branch even when the remote default is unknown', async () => {
+    const { url } = await makeUpstream(3);
+    const noLsRemote = vi.fn(async (cmd: string, args: string[] = [], opts = {}) =>
+      args.includes('ls-remote') ? EARLY_EOF : exec(cmd, args, opts)
+    );
+    const deps = makeDeps({ executor: noLsRemote });
 
-    const result = await prepareMirror('upstream', 'git@github.com:other/upstream.git', deps);
-    expect(result.status).toBe('unavailable');
-    if (result.status !== 'unavailable') return;
-    expect(result.warning).toContain('cloning directly');
+    await prepare(url, deps);
+
+    // init's default HEAD (master) doesn't exist upstream; HEAD must still resolve
+    await expect(
+      gitOk(['-C', mirrorOf(url, deps).mirror, 'rev-parse', '--verify', 'HEAD'])
+    ).resolves.toMatch(/^[0-9a-f]{40}$/);
   });
 });
 
@@ -331,7 +457,7 @@ describe('clone --reference <mirror> --dissociate', () => {
   it('produces a self-contained workspace whose origin is the real URL', async () => {
     const { url } = await makeUpstream(4);
     const deps = makeDeps();
-    const result = await prepareMirror('upstream', url, deps);
+    const result = await prepare(url, deps);
     if (result.status !== 'fresh') throw new Error('expected fresh mirror');
 
     const ws = join(tempDir, 'ws');
@@ -361,6 +487,7 @@ describe('adoptMirror', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.slug).toBe('upstream');
+    expect(result.path).toBe(mirrorOf(url, deps).mirror);
     expect(await gitOk(['-C', result.path, 'show-ref'])).not.toContain('my-wip');
 
     // Objects are hardlinked from the source, not copied
@@ -377,7 +504,7 @@ describe('adoptMirror', () => {
     expect(await gitOk(['-C', result.path, 'symbolic-ref', 'HEAD'])).toBe('refs/heads/trunk');
 
     // And create's next refresh treats it as a normal mirror
-    const prepared = await prepareMirror('upstream', url, deps);
+    const prepared = await prepare(url, deps);
     expect(prepared.status).toBe('fresh');
   });
 
@@ -392,12 +519,24 @@ describe('adoptMirror', () => {
     expect(result.error.code).toBe('MIRROR_SOURCE_SHALLOW');
   });
 
+  it('rejects partial (filtered) clones', async () => {
+    const { path, url } = await makeUpstream(3);
+    await gitOk(['-C', path, 'config', 'uploadpack.allowFilter', 'true']);
+    const clone = join(tempDir, 'partial');
+    await gitOk(['clone', '--quiet', '--filter=blob:none', url, clone]);
+
+    const result = await adoptMirror(clone, makeDeps(), { deriveSlug: deriveRepoSlug });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe('MIRROR_SOURCE_PARTIAL');
+  });
+
   it('refuses to overwrite an existing mirror without force', async () => {
     const { url } = await makeUpstream(2);
     const clone = join(tempDir, 'c');
     await gitOk(['clone', '--quiet', url, clone]);
     const deps = makeDeps();
-    await prepareMirror('upstream', url, deps);
+    await prepare(url, deps);
 
     const result = await adoptMirror(clone, deps, { deriveSlug: deriveRepoSlug });
     expect(result.ok).toBe(false);

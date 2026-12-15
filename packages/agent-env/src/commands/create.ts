@@ -82,6 +82,18 @@ export const createCommand = new Command('create')
     console.log(`Creating instance '${name}' from ${repoUrl}...`);
 
     const progress = createProgressLine();
+    // Warnings emitted while the multi-line progress block is drawn would be
+    // overwritten by its next redraw, so hold them until it is cleared.
+    const warnings: string[] = [];
+    const baseLogger = deps.logger;
+    deps.logger = {
+      info: (msg) => baseLogger?.info(msg),
+      warn: (msg) => warnings.push(msg),
+    };
+    const flushWarnings = () => {
+      progress.clear();
+      for (const msg of warnings.splice(0)) baseLogger?.warn(msg);
+    };
     try {
       const result = await createInstance(name, repoUrl, deps, {
         purpose: options.purpose,
@@ -89,7 +101,7 @@ export const createCommand = new Command('create')
         pull: options.pull,
         mirror: options.mirror,
       });
-      progress.clear();
+      flushWarnings();
 
       if (!result.ok) {
         const { code, message, suggestion } = result.error;
@@ -114,6 +126,6 @@ export const createCommand = new Command('create')
         }
       }
     } finally {
-      progress.clear();
+      flushWarnings();
     }
   });
