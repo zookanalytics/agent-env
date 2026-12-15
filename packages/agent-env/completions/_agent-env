@@ -51,6 +51,7 @@ _agent_env() {
     'purpose:Get or set the purpose/label for an instance. Inside a container: no instance name needed (agent-env purpose [value])'
     'on:Open the interactive menu for an instance'
     'repos:List tracked repositories'
+    'mirror:Manage per-repo git mirrors used to speed up create'
     'tmux-status:Output formatted instance status for tmux status bar (container only)'
     'completion:Generate shell completion script for bash or zsh'
   )

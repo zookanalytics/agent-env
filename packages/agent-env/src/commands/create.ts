@@ -15,6 +15,7 @@ interface CreateOptions {
   purpose?: string;
   attach?: boolean;
   pull?: boolean;
+  mirror?: boolean;
 }
 
 export const createCommand = new Command('create')
@@ -24,6 +25,7 @@ export const createCommand = new Command('create')
   .option('--purpose <text>', 'Set the instance purpose/label at creation time')
   .option('--attach', 'Attach immediately after creation')
   .option('--no-pull', 'Skip pulling the managed image (use cached image)')
+  .option('--no-mirror', 'Clone directly from the URL instead of via the per-repo mirror')
   .option('--baseline', '[REMOVED] Config merge replaces this flag')
   .option('--no-baseline', '[REMOVED] Config merge replaces this flag')
   .action(async (name: string, options: CreateOptions & { baseline?: boolean }) => {
@@ -85,6 +87,7 @@ export const createCommand = new Command('create')
         purpose: options.purpose,
         onProgress: progress.update,
         pull: options.pull,
+        mirror: options.mirror,
       });
       progress.clear();
 
