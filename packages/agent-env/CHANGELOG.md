@@ -1,5 +1,21 @@
 # @zookanalytics/agent-env
 
+## 1.5.0
+
+### Minor Changes
+
+- [#139](https://github.com/zookanalytics/agent-env/pull/139) [`de511a6`](https://github.com/zookanalytics/agent-env/commit/de511a6a7e132c5fc96134c1c5ccfc130a71184e) Thanks [@johnzook](https://github.com/johnzook)! - Speed up `create` and make it resilient to flaky networks with a per-repo git mirror.
+  - `create` keeps a bare mirror per repo under `~/.agent-env/repos/<slug>/mirrors/` (keyed by host/owner/repo, so SSH and HTTPS URLs share one), refreshes it incrementally, and clones with `--reference --dissociate`, so only new objects are downloaded and workspaces stay self-contained. Pass `--no-mirror` to skip it.
+  - The first mirror is built in resumable stages (depth 1, then growing `--deepen` chunks with retries), so an interrupted download picks up where it left off.
+  - If the mirror can't be refreshed (for example, the network is down), the workspace is cloned from the cached mirror and `origin` still points at the real URL.
+  - New `agent-env mirror add <path>` adopts an existing local clone as the mirror.
+  - The fixed 120s clone timeout is gone. Dead connections are now caught by SSH keepalives and HTTPS low-speed limits, so large clones are no longer killed partway through.
+  - Clone failures caused by dropped connections (for example, `early EOF`) now suggest retrying or `mirror add` instead of checking the repository URL.
+
+### Patch Changes
+
+- [#141](https://github.com/zookanalytics/agent-env/pull/141) [`bcab095`](https://github.com/zookanalytics/agent-env/commit/bcab095964f9d115d7a554e712831383dc972c4e) Thanks [@johnzook](https://github.com/johnzook)! - Normalize a world-writable umask to 022 in `/etc/zsh/zshenv`, so every zsh gets it, not just shells inside the managed tmux session. The devcontainer CLI's environment probe starts an interactive zsh with umask 0000 when the container starts, before tmux. oh-my-zsh still created its completions cache as world-writable, so new shells kept printing the "Insecure completion-dependent directories" warning.
+
 ## 1.4.1
 
 ### Patch Changes
