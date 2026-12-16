@@ -126,6 +126,10 @@ RUN mkdir -p /run/sshd && \
   usermod -p '*' -s /bin/zsh node
 COPY image/config/sshd_config /etc/ssh/sshd_config
 
+# Normalize a world-writable umask in every zsh (see the snippet for why)
+COPY image/config/zshenv-umask.zsh /tmp/zshenv-umask.zsh
+RUN cat /tmp/zshenv-umask.zsh >> /etc/zsh/zshenv && rm /tmp/zshenv-umask.zsh
+
 EXPOSE 22
 
 # Set up non-root user
